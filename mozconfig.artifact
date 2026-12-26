@@ -1,0 +1,12 @@
+# Mozilla artifact build configuration for FreeFox (Firefox for Android / Fenix)
+# Artifact builds download prebuilt GeckoView native libraries from Mozilla's CI
+# so APK builds finish in minutes instead of compiling C++/Rust Gecko from scratch.
+
+ac_add_options --enable-project=mobile/android
+ac_add_options --enable-artifact-builds
+
+# Target ABI (override via FREEFOX_TARGET in scripts/build-apk.sh if needed)
+# Common values: aarch64 (64-bit ARM phones), arm (32-bit ARM), x86_64 (emulators)
+ac_add_options --target=aarch64
+
+mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/objdir-freefox

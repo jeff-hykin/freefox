@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  resolver-tests:
+    name: Freenet URL Resolver Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Run FreenetUrlResolverTest
+        working-directory: standalone-tests
+        run: gradle test --console=plain
+
+  verify-patches:
+    name: Verify Patches Apply to Pinned Firefox
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch pinned upstream Firefox files
+        run: ./scripts/fetch-upstream.sh --patch-check-only
+
+      - name: Check all patches apply cleanly
+        run: ./scripts/apply-patches.sh --check build/patch-check
+
+  lint-scripts:
+    name: ShellCheck Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ShellCheck
+        run: shellcheck scripts/*.sh

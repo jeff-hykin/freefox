@@ -1,0 +1,7 @@
+build/
+dist/
+standalone-tests/.gradle/
+standalone-tests/build/
+.DS_Store
+*.iml
+.idea/

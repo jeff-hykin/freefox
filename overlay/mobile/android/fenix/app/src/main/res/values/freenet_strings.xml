@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This Source Code Form is subject to the terms of the Mozilla Public
+   - License, v. 2.0. If a copy of the MPL was not distributed with this
+   - file, You can obtain one at http://mozilla.org/MPL/2.0/. -->
+<resources>
+    <string name="preferences_freenet_relay">Freenet relay</string>
+    <string name="preferences_freenet_relay_dialog_message">Gateway used to open free:, freenet:, and localhost:7509 Freenet links (for example, https://web.freenet.org, your own hosted-mode relay, or http://127.0.0.1:7509).</string>
+    <string name="preferences_freenet_relay_reset">Reset to default</string>
+    <string name="preferences_freenet_relay_saved">Freenet relay set to %1$s</string>
+</resources>

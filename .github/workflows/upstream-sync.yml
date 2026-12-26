@@ -1,0 +1,78 @@
+name: Upstream Firefox Sync
+
+on:
+  schedule:
+    # Check Mozilla's Firefox release branch every Monday at 09:00 UTC
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    name: Sync with mozilla-firefox/firefox release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check and test latest upstream Firefox release
+        id: sync
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          ./scripts/sync-upstream.sh > sync.log 2>&1
+          STATUS=$?
+          cat sync.log
+          echo "exit_code=${STATUS}" >> "$GITHUB_OUTPUT"
+          if [[ "$STATUS" -eq 0 ]] && ! git diff --quiet upstream.env; then
+            # shellcheck source=upstream.env
+            source upstream.env
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+            echo "version=${UPSTREAM_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "commit=${UPSTREAM_COMMIT}" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open Pull Request for clean upstream bump
+        if: steps.sync.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.sync.outputs.version }}"
+          COMMIT="${{ steps.sync.outputs.commit }}"
+          BRANCH="upstream/firefox-${VERSION}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add upstream.env
+          git commit -m "Update upstream Firefox to ${VERSION} (${COMMIT:0:12})"
+          git push --force-with-lease origin "$BRANCH"
+
+          if gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qx '0'; then
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "Update upstream Firefox to ${VERSION}" \
+              --body "Automated upstream sync from \`mozilla-firefox/firefox\` (\`release\` branch).
+
+          - **Firefox version:** \`${VERSION}\`
+          - **Commit:** \`${COMMIT}\`
+          - **Patch verification:** All FreeFox patches in \`patches/series\` applied cleanly."
+          fi
+
+      - name: Open Issue on patch conflict
+        if: steps.sync.outputs.exit_code != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY="$(printf 'Automated upstream sync detected patch conflicts against the latest Firefox `release` branch.\n\n```\n%s\n```' "$(cat sync.log)")"
+          gh issue create \
+            --title "Upstream Firefox sync: patches need rebase" \
+            --body "$BODY"
+          exit 1

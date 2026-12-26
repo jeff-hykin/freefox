@@ -1,0 +1,46 @@
+Subject: [PATCH 3/4] Add configurable Freenet relay option to Advanced settings
+
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/settings/SettingsFragment.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/settings/SettingsFragment.kt
+index 8e08d2f..5138fa0 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/settings/SettingsFragment.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/settings/SettingsFragment.kt
+@@ -500,6 +500,14 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment
+                 }
+ 
+                 // Advanced preferences
++                resources.getString(R.string.pref_key_freenet_relay) -> {
++                    org.mozilla.fenix.freenet.FreenetSettings.showRelayDialog(requireContext()) { updatedRelay ->
++                        findPreference<Preference>(getPreferenceKey(R.string.pref_key_freenet_relay))?.summary =
++                            updatedRelay
++                    }
++                    null
++                }
++
+                 resources.getString(R.string.pref_key_addons) -> {
+                     Addons.openAddonsInSettings.record(NoExtras())
+                     SettingsFragmentDirections.actionSettingsFragmentToAddonsFragment()
+@@ -688,6 +696,8 @@ class SettingsFragment : PreferenceFragmentCompat(), SystemInsetsPaddedFragment
+         setupDnsOverHttpsPreference(settings)
+         setupEmailMaskPreference(settings, requireComponents)
+         setupAutofillPreferences(settings)
++        findPreference<Preference>(getPreferenceKey(R.string.pref_key_freenet_relay))?.summary =
++            org.mozilla.fenix.freenet.FreenetSettings.getRelayUrl(requireContext())
+     }
+ 
+     private fun setupAutofillPreferences(settings: Settings) {
+diff --git a/mobile/android/fenix/app/src/main/res/xml/preferences.xml b/mobile/android/fenix/app/src/main/res/xml/preferences.xml
+index b18591d..52247fe 100644
+--- a/mobile/android/fenix/app/src/main/res/xml/preferences.xml
++++ b/mobile/android/fenix/app/src/main/res/xml/preferences.xml
+@@ -182,6 +182,11 @@
+         android:title="@string/preferences_category_advanced"
+         android:key="@string/pref_key_advanced"
+         android:layout="@layout/preference_category_no_icon_style">
++        <androidx.preference.Preference
++            android:key="@string/pref_key_freenet_relay"
++            app:iconSpaceReserved="false"
++            android:title="@string/preferences_freenet_relay" />
++
+         <androidx.preference.Preference
+             android:key="@string/pref_key_addons"
+             app:iconSpaceReserved="false"

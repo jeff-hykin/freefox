@@ -1,0 +1,31 @@
+Subject: [PATCH 1/4] Register free: and freenet: URI schemes in AndroidManifest.xml
+
+diff --git a/mobile/android/fenix/app/src/main/AndroidManifest.xml b/mobile/android/fenix/app/src/main/AndroidManifest.xml
+index 221b848..347c34b 100644
+--- a/mobile/android/fenix/app/src/main/AndroidManifest.xml
++++ b/mobile/android/fenix/app/src/main/AndroidManifest.xml
+@@ -621,6 +621,15 @@
+                 <data android:scheme="https" />
+             </intent-filter>
+ 
++            <!-- FreeFox: accept free: and freenet: links from other apps and QR scanners -->
++            <intent-filter>
++                <action android:name="android.intent.action.VIEW" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <category android:name="android.intent.category.BROWSABLE" />
++                <data android:scheme="free" />
++                <data android:scheme="freenet" />
++            </intent-filter>
++
+             <!--Exposed specific deep links for third-party apps to open wallpaper settings.-->
+             <intent-filter>
+                 <action android:name="android.intent.action.VIEW" />
+@@ -677,6 +686,8 @@
+                 <category android:name="android.intent.category.DEFAULT" />
+                 <data android:scheme="http" />
+                 <data android:scheme="https" />
++                <data android:scheme="free" />
++                <data android:scheme="freenet" />
+             </intent-filter>
+ 
+             <intent-filter>

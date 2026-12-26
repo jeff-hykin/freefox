@@ -1,0 +1,69 @@
+Subject: [PATCH 2/4] Wire Freenet URL resolution into address bar, page requests, and intents
+
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/AppRequestInterceptor.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/AppRequestInterceptor.kt
+index 81166be..59c94f2 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/AppRequestInterceptor.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/AppRequestInterceptor.kt
+@@ -53,6 +53,10 @@ class AppRequestInterceptor(
+             return it
+         }
+ 
++        org.mozilla.fenix.freenet.FreenetRequestInterceptor.intercept(context, uri)?.let {
++            return it
++        }
++
+         if (interceptAboutHomeRequest(uri)) {
+             // Let the original request proceed.
+             return null
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/IntentReceiverActivity.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/IntentReceiverActivity.kt
+index f83d4d5..603aa9f 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/IntentReceiverActivity.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/IntentReceiverActivity.kt
+@@ -79,6 +79,8 @@ class IntentReceiverActivity : Activity() {
+     }
+ 
+     fun processIntent(intent: Intent) {
++        org.mozilla.fenix.freenet.FreenetRequestInterceptor.rewriteIntentIfNeeded(this, intent)
++
+         val data = intent.toSafeIntent().data
+         if (intent.action == Intent.ACTION_VIEW && data != null && isFxaPairingLink(data, fxaServerUrl())) {
+             processPairingLink(data)
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/UseCases.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/UseCases.kt
+index 65c8cd7..8a12087 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/UseCases.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/UseCases.kt
+@@ -167,6 +167,9 @@ class UseCases(
+             searchUseCases = searchUseCases,
+             homepageTitle = context.getString(R.string.tab_tray_homepage_tab),
+             profiler = engine.value.profiler,
++            resolveFreenetUrl = { input ->
++                org.mozilla.fenix.freenet.FreenetRequestInterceptor.resolveUrl(context, input)
++            },
+         )
+     }
+ 
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/usecases/FenixBrowserUseCases.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/usecases/FenixBrowserUseCases.kt
+index 0cb787f..ebeb1f0 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/usecases/FenixBrowserUseCases.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/usecases/FenixBrowserUseCases.kt
+@@ -35,6 +35,7 @@ class FenixBrowserUseCases(
+     private val searchUseCases: SearchUseCases,
+     private val homepageTitle: String,
+     private val profiler: Profiler?,
++    private val resolveFreenetUrl: (String) -> String? = { null },
+ ) {
+     /**
+      * Loads a URL or performs a search depending on the value of [searchTermOrURL].
+@@ -67,9 +68,10 @@ class FenixBrowserUseCases(
+         // In situations where we want to perform a search but have no search engine (e.g. the user
+         // has removed all of them, or we couldn't load any) we will pass searchTermOrURL to Gecko
+         // and let it try to load whatever was entered.
+-        val isNavigation = !forceSearch && searchTermOrURL.isUrl()
++        val resolvedFreenetUrl = if (!forceSearch) resolveFreenetUrl(searchTermOrURL) else null
++        val isNavigation = !forceSearch && (resolvedFreenetUrl != null || searchTermOrURL.isUrl())
+         if (searchEngine == null || isNavigation) {
+-            val url = if (isNavigation) searchTermOrURL.toNormalizedUrl() else searchTermOrURL
++            val url = resolvedFreenetUrl ?: if (isNavigation) searchTermOrURL.toNormalizedUrl() else searchTermOrURL
+             if (newTab) {
+                 tabsUseCases.addTab.invoke(
+                     url = url,
