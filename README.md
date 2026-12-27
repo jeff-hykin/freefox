@@ -47,10 +47,12 @@ cd standalone-tests && gradle test
 ./scripts/apply-patches.sh --check build/patch-check
 ```
 
-### Pull latest upstream Firefox release
+### Pull latest upstream Firefox & patch locally
 ```bash
-./scripts/sync-upstream.sh --dry-run   # test against latest mozilla-firefox/firefox release
-./scripts/sync-upstream.sh             # update upstream.env if patches apply cleanly
+./run/update                # pulls latest Firefox release, 3-way-rebases drifted patches, updates upstream.env, syncs & patches build/firefox
+./run/update --dry-run      # test against latest upstream without changing any files
+./run/update --no-checkout  # update upstream.env & verify/refresh patches without cloning Firefox
+./run/update --build Debug  # update, patch, and build the Debug APK in one command
 ```
 
 ### Build an Android APK locally

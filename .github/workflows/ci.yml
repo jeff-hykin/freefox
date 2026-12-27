@@ -46,4 +46,4 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run ShellCheck
-        run: shellcheck scripts/*.sh
+        run: shellcheck run/update scripts/*.sh

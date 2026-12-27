@@ -1,0 +1,868 @@
+#!/usr/bin/env bash
+# FreeFox robust upstream updater & patcher.
+# Pulls the latest upstream Firefox for Android (mozilla-firefox/firefox),
+# verifies or 3-way-rebases FreeFox patches, updates upstream.env, syncs the
+# local Firefox checkout, and cleanly applies the FreeFox overlay and patches.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UPSTREAM_ENV="$ROOT_DIR/upstream.env"
+SERIES_FILE="$ROOT_DIR/patches/series"
+OVERLAY_DIR="$ROOT_DIR/overlay"
+REBASE_DIR="$ROOT_DIR/build/patch-rebase"
+LOCK_DIR="$ROOT_DIR/build/.update.lock"
+
+# Defaults
+DRY_RUN=0
+NO_CHECKOUT=0
+PINNED_ONLY=0
+NO_REFRESH_PATCHES=0
+EXPORT_PATCHES=0
+RUN_VERIFY=0
+BUILD_VARIANT=""
+FORCE=0
+VERBOSE=0
+OVERRIDE_BRANCH=""
+OVERRIDE_COMMIT=""
+TARGET_DIR="${FREEFOX_DIR:-$ROOT_DIR/build/firefox}"
+FETCH_DEPTH="${FREEFOX_FETCH_DEPTH:-50}"
+
+# Colors (disabled automatically when stdout is not a TTY)
+if [[ -t 1 ]]; then
+    C_RESET=$'\033[0m'
+    C_RED=$'\033[31m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+    C_BLUE=$'\033[34m'
+else
+    C_RESET=""
+    C_RED=""
+    C_GREEN=""
+    C_YELLOW=""
+    C_BLUE=""
+fi
+
+log()  { printf '%s[update]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%s[  ok  ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[ warn ]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%s[error ]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+dbg()  { [[ "$VERBOSE" -eq 1 ]] && printf '[debug ] %s\n' "$*" >&2 || true; }
+
+usage() {
+    cat <<'EOF'
+Usage: ./run/update [options]
+
+Pulls the latest upstream Firefox release, verifies or 3-way-rebases FreeFox
+patches, updates upstream.env, syncs build/firefox, and applies overlay+patches.
+
+Options:
+  --dry-run               Check upstream & test/simulate patches without modifying files
+  --no-checkout           Only update upstream.env & verify/refresh patches (skip Firefox clone)
+  --patch-only            Alias for --no-checkout
+  --pinned                Keep current upstream.env commit; just sync & patch build/firefox
+  --branch <name>         Override upstream branch (default: value in upstream.env)
+  --commit <sha>          Target a specific 40-char upstream commit SHA
+  --target-dir <path>     Path to local Firefox checkout (default: ./build/firefox)
+  --depth <n>             Git shallow fetch depth (default: 50; keeps artifact builds working)
+  --no-refresh-patches    Do not auto-update drifted patch files on clean 3-way merge
+  --export-patches        Export manually resolved conflicts from build/patch-rebase into patches/
+  --verify                Also run standalone resolver unit tests (if gradle is installed)
+  --build [Debug|Release] Build the Android APK after updating and patching
+  --force                 Force re-apply even if state stamp matches, and override live lock
+  -v, --verbose           Enable verbose diagnostics
+  -h, --help              Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --no-checkout|--patch-only)
+            NO_CHECKOUT=1
+            shift
+            ;;
+        --pinned)
+            PINNED_ONLY=1
+            shift
+            ;;
+        --branch)
+            [[ $# -ge 2 ]] || { err "--branch requires a value"; exit 2; }
+            OVERRIDE_BRANCH="$2"
+            shift 2
+            ;;
+        --commit)
+            [[ $# -ge 2 ]] || { err "--commit requires a 40-char SHA"; exit 2; }
+            OVERRIDE_COMMIT="$2"
+            shift 2
+            ;;
+        --target-dir)
+            [[ $# -ge 2 ]] || { err "--target-dir requires a path"; exit 2; }
+            TARGET_DIR="$2"
+            shift 2
+            ;;
+        --depth)
+            [[ $# -ge 2 ]] || { err "--depth requires a positive integer"; exit 2; }
+            FETCH_DEPTH="$2"
+            shift 2
+            ;;
+        --no-refresh-patches)
+            NO_REFRESH_PATCHES=1
+            shift
+            ;;
+        --export-patches)
+            EXPORT_PATCHES=1
+            shift
+            ;;
+        --verify)
+            RUN_VERIFY=1
+            shift
+            ;;
+        --build)
+            if [[ $# -ge 2 && "$2" != -* ]]; then
+                BUILD_VARIANT="$2"
+                shift 2
+            else
+                BUILD_VARIANT="Debug"
+                shift
+            fi
+            ;;
+        --force)
+            FORCE=1
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            err "Unknown option: $1 (try --help)"
+            exit 2
+            ;;
+    esac
+done
+
+if ! [[ "$FETCH_DEPTH" =~ ^[0-9]+$ ]] || [[ "$FETCH_DEPTH" -lt 1 ]]; then
+    err "--depth must be a positive integer, got: $FETCH_DEPTH"
+    exit 2
+fi
+
+if [[ -n "$OVERRIDE_COMMIT" ]] && ! [[ "$OVERRIDE_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    err "--commit must be a full 40-character hexadecimal SHA, got: $OVERRIDE_COMMIT"
+    exit 2
+fi
+
+# Temp & lock cleanup
+TMP_DIRS=()
+LOCK_HELD=0
+
+cleanup() {
+    local rc=$?
+    for d in "${TMP_DIRS[@]:-}"; do
+        [[ -n "$d" && -d "$d" ]] && rm -rf "$d" || true
+    done
+    if [[ "$LOCK_HELD" -eq 1 && -d "$LOCK_DIR" ]]; then
+        rm -rf "$LOCK_DIR" || true
+    fi
+    return "$rc"
+}
+trap cleanup EXIT INT TERM
+
+make_tmp_dir() {
+    local d
+    d="$(mktemp -d "${TMPDIR:-/tmp}/freefox-update.XXXXXX")"
+    TMP_DIRS+=("$d")
+    printf '%s\n' "$d"
+}
+
+acquire_lock() {
+    mkdir -p "$(dirname "$LOCK_DIR")"
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid"
+        date -u '+%Y-%m-%dT%H:%M:%SZ' > "$LOCK_DIR/started"
+        LOCK_HELD=1
+        return 0
+    fi
+
+    local existing_pid=""
+    [[ -f "$LOCK_DIR/pid" ]] && existing_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+        if [[ "$FORCE" -eq 1 ]]; then
+            warn "Overriding active lock held by PID $existing_pid (--force)."
+            rm -rf "$LOCK_DIR"
+            mkdir "$LOCK_DIR"
+            printf '%s\n' "$$" > "$LOCK_DIR/pid"
+            LOCK_HELD=1
+            return 0
+        fi
+        err "Another update is already running (PID $existing_pid, lock: $LOCK_DIR)."
+        err "Wait for it to finish or pass --force to override."
+        exit 1
+    fi
+
+    warn "Removing stale lock at $LOCK_DIR (dead PID ${existing_pid:-unknown})."
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR"
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    LOCK_HELD=1
+}
+
+require_cmd() {
+    local cmd="$1"
+    local hint="${2:-}"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        err "Required command '$cmd' not found in PATH.${hint:+ $hint}"
+        exit 1
+    fi
+}
+
+# Detect GitHub token (optional, raises API rate limit from 60/hr to 5000/hr)
+GH_AUTH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+if [[ -z "$GH_AUTH_TOKEN" ]] && command -v gh >/dev/null 2>&1; then
+    GH_AUTH_TOKEN="$(gh auth token 2>/dev/null || true)"
+fi
+
+# Retry wrapper for curl (compatible with macOS and Linux curl versions)
+fetch_url() {
+    local url="$1"
+    local out_file="${2:-}"
+    local use_auth="${3:-0}"
+    local attempt=1
+    local max_attempts=4
+    local delay=2
+    local -a curl_args=(-fsSL --connect-timeout 15 --max-time 60)
+
+    if [[ "$use_auth" -eq 1 && -n "$GH_AUTH_TOKEN" ]]; then
+        curl_args+=(-H "Authorization: Bearer ${GH_AUTH_TOKEN}")
+    fi
+
+    while [[ "$attempt" -le "$max_attempts" ]]; do
+        dbg "curl attempt $attempt/$max_attempts: $url"
+        if [[ -n "$out_file" ]]; then
+            local tmp_out="${out_file}.part.$$"
+            if curl "${curl_args[@]}" "$url" -o "$tmp_out"; then
+                mv -f "$tmp_out" "$out_file"
+                return 0
+            fi
+            rm -f "$tmp_out"
+        else
+            if curl "${curl_args[@]}" "$url"; then
+                return 0
+            fi
+        fi
+
+        if [[ "$attempt" -lt "$max_attempts" ]]; then
+            warn "Download failed ($url), retrying in ${delay}s (${attempt}/${max_attempts})..."
+            sleep "$delay"
+            delay=$((delay * 2))
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    err "Failed to fetch $url after ${max_attempts} attempts."
+    return 1
+}
+
+# Compute a deterministic SHA-256 fingerprint of upstream.env + overlay/ + patches/
+compute_state_fingerprint() {
+    python3 - "$ROOT_DIR" <<'PY'
+import hashlib, os, sys
+root = sys.argv[1]
+h = hashlib.sha256()
+
+def add_file(rel):
+    p = os.path.join(root, rel)
+    h.update(rel.encode("utf-8") + b"\0")
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    h.update(b"\0")
+
+add_file("upstream.env")
+for sub in ("patches", "overlay"):
+    base = os.path.join(root, sub)
+    if not os.path.isdir(base):
+        continue
+    files = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames.sort()
+        for fn in sorted(filenames):
+            full = os.path.join(dirpath, fn)
+            files.append(os.path.relpath(full, root))
+    for rel in sorted(files):
+        add_file(rel)
+
+print(h.hexdigest())
+PY
+}
+
+# Load series into global SERIES array
+load_series() {
+    if [[ ! -f "$SERIES_FILE" ]]; then
+        err "Missing patch series file: $SERIES_FILE"
+        exit 1
+    fi
+    SERIES=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && SERIES+=("$line")
+    done < <(grep -vE '^\s*(#|$)' "$SERIES_FILE")
+
+    if [[ "${#SERIES[@]}" -eq 0 ]]; then
+        err "No patches listed in $SERIES_FILE"
+        exit 1
+    fi
+
+    local p
+    for p in "${SERIES[@]}"; do
+        if [[ ! -s "$ROOT_DIR/patches/$p" ]]; then
+            err "Patch listed in series is missing or empty: patches/$p"
+            exit 1
+        fi
+    done
+}
+
+# Collect unique upstream file paths touched by patches/series into PATCH_FILES
+collect_patch_files() {
+    PATCH_FILES=()
+    local line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && PATCH_FILES+=("$line")
+    done < <(
+        for p in "${SERIES[@]}"; do
+            grep -hE '^\+\+\+ b/' "$ROOT_DIR/patches/$p" || true
+        done | sed 's|^+++ b/||' | sort -u
+    )
+}
+
+# Preserve Subject: header (if any) when regenerating a patch file atomically
+write_patch_with_subject() {
+    local patch_path="$1"
+    local diff_content="$2"
+    local subject_line=""
+    subject_line="$(grep -m1 '^Subject:' "$patch_path" 2>/dev/null || true)"
+
+    local tmp_patch="${patch_path}.tmp.$$"
+    {
+        if [[ -n "$subject_line" ]]; then
+            printf '%s\n\n' "$subject_line"
+        fi
+        printf '%s\n' "$diff_content"
+    } > "$tmp_patch"
+    mv -f "$tmp_patch" "$patch_path"
+}
+
+write_upstream_env_atomic() {
+    local repo="$1"
+    local branch="$2"
+    local version="$3"
+    local commit="$4"
+    local tmp_env="${UPSTREAM_ENV}.tmp.$$"
+    cat > "$tmp_env" <<EOF
+# Pinned upstream Mozilla Firefox (Fenix) source
+# Updated automatically by ./run/update, scripts/sync-upstream.sh, and .github/workflows/upstream-sync.yml
+UPSTREAM_REPO="${repo}"
+UPSTREAM_BRANCH="${branch}"
+UPSTREAM_VERSION="${version}"
+UPSTREAM_COMMIT="${commit}"
+EOF
+    mv -f "$tmp_env" "$UPSTREAM_ENV"
+}
+
+# Export manually resolved conflicts from build/patch-rebase back into patches/
+handle_export_patches() {
+    if [[ ! -d "$REBASE_DIR/.git" ]] || [[ ! -f "$REBASE_DIR/.rebase-meta.env" ]]; then
+        err "No rebase workspace found at $REBASE_DIR."
+        err "Run ./run/update first; this option is used after resolving patch conflicts."
+        exit 1
+    fi
+
+    if [[ -d "$REBASE_DIR/.git/rebase-merge" ]] || [[ -d "$REBASE_DIR/.git/rebase-apply" ]] || [[ -f "$REBASE_DIR/.git/CHERRY_PICK_HEAD" ]]; then
+        err "Rebase/cherry-pick in $REBASE_DIR is still in progress!"
+        err "Finish resolving conflicts, run 'git -C $REBASE_DIR add -A && git -C $REBASE_DIR cherry-pick --continue', then re-run --export-patches."
+        exit 1
+    fi
+
+    if [[ -n "$(git -C "$REBASE_DIR" status --porcelain)" ]]; then
+        err "Uncommitted changes remain in $REBASE_DIR. Commit them to the appropriate patch commit first."
+        exit 1
+    fi
+
+    # shellcheck disable=SC1091
+    source "$REBASE_DIR/.rebase-meta.env"
+    load_series
+
+    local base_sha
+    base_sha="$(git -C "$REBASE_DIR" rev-parse new-upstream-base)"
+    local commits=()
+    local c
+    while IFS= read -r c; do
+        [[ -n "$c" ]] && commits+=("$c")
+    done < <(git -C "$REBASE_DIR" rev-list --reverse "${base_sha}..HEAD")
+
+    if [[ "${#commits[@]}" -ne "${#SERIES[@]}" ]]; then
+        err "Expected ${#SERIES[@]} patch commits above new-upstream-base in $REBASE_DIR, found ${#commits[@]}."
+        exit 1
+    fi
+
+    log "Exporting ${#SERIES[@]} resolved patch(es) into patches/..."
+    local i=0
+    for patch_name in "${SERIES[@]}"; do
+        local sha="${commits[$i]}"
+        local diff_out
+        diff_out="$(git -C "$REBASE_DIR" diff "${sha}~1" "$sha")"
+        if [[ -z "$diff_out" ]]; then
+            err "Resolved commit $sha for $patch_name produced an empty diff."
+            exit 1
+        fi
+        write_patch_with_subject "$ROOT_DIR/patches/$patch_name" "$diff_out"
+        ok "Exported patches/$patch_name"
+        i=$((i + 1))
+    done
+
+    write_upstream_env_atomic "$TARGET_REPO" "$TARGET_BRANCH" "$TARGET_VERSION" "$TARGET_COMMIT"
+    ok "Updated upstream.env -> Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12})"
+    rm -rf "$REBASE_DIR"
+    ok "Cleaned up $REBASE_DIR. You can now run ./run/update --pinned to sync build/firefox."
+    exit 0
+}
+
+# Resolve latest upstream commit and display version
+resolve_upstream_target() {
+    if [[ "$PINNED_ONLY" -eq 1 ]]; then
+        TARGET_COMMIT="$UPSTREAM_COMMIT"
+        TARGET_VERSION="$UPSTREAM_VERSION"
+        log "Using pinned upstream: Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12})"
+        return 0
+    fi
+
+    if [[ -n "$OVERRIDE_COMMIT" ]]; then
+        TARGET_COMMIT="$(printf '%s' "$OVERRIDE_COMMIT" | tr '[:upper:]' '[:lower:]')"
+    else
+        log "Checking latest commit on ${TARGET_REPO} (${TARGET_BRANCH})..."
+        local api_json=""
+        if api_json="$(fetch_url "https://api.github.com/repos/${TARGET_REPO}/commits/${TARGET_BRANCH}" "" 1 2>/dev/null)"; then
+            TARGET_COMMIT="$(printf '%s' "$api_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null || true)"
+        fi
+
+        if ! [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            warn "GitHub REST API unavailable or rate-limited; falling back to git ls-remote..."
+            TARGET_COMMIT="$(git ls-remote "https://github.com/${TARGET_REPO}.git" "refs/heads/${TARGET_BRANCH}" | awk 'NR==1 {print $1}')"
+        fi
+
+        if ! [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            err "Could not resolve latest commit for ${TARGET_REPO}@${TARGET_BRANCH}."
+            exit 1
+        fi
+    fi
+
+    if [[ "$TARGET_COMMIT" == "$UPSTREAM_COMMIT" ]]; then
+        TARGET_VERSION="$UPSTREAM_VERSION"
+        return 0
+    fi
+
+    TARGET_VERSION="$(
+        fetch_url "https://raw.githubusercontent.com/${TARGET_REPO}/${TARGET_COMMIT}/browser/config/version_display.txt" 2>/dev/null \
+            | tr -d '\r\n' || true
+    )"
+    if [[ -z "$TARGET_VERSION" ]]; then
+        TARGET_VERSION="$(
+            fetch_url "https://raw.githubusercontent.com/${TARGET_REPO}/${TARGET_COMMIT}/browser/config/version.txt" 2>/dev/null \
+                | tr -d '\r\n' || true
+        )"
+    fi
+    if [[ -z "$TARGET_VERSION" ]]; then
+        TARGET_VERSION="${TARGET_COMMIT:0:12}"
+    fi
+}
+
+# Verify none of our overlay files collide with upstream files at TARGET_COMMIT
+check_overlay_collisions() {
+    if [[ ! -d "$OVERLAY_DIR" ]]; then
+        return 0
+    fi
+
+    local rel_files=()
+    local f
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && rel_files+=("$f")
+    done < <(cd "$OVERLAY_DIR" && find . -type f | sed 's|^\./||' | sort)
+
+    if [[ "${#rel_files[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    log "Checking ${#rel_files[@]} overlay file(s) for upstream collisions..."
+    local collisions=0
+    for rel in "${rel_files[@]}"; do
+        local url="https://raw.githubusercontent.com/${TARGET_REPO}/${TARGET_COMMIT}/${rel}"
+        local http_code
+        http_code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 -I "$url" || echo "000")"
+        if [[ "$http_code" == "200" ]]; then
+            err "Overlay collision detected: '$rel' now exists upstream in Firefox ${TARGET_VERSION}!"
+            collisions=1
+        fi
+    done
+
+    if [[ "$collisions" -ne 0 ]]; then
+        err "Convert colliding overlay file(s) into patches or rename them before updating."
+        exit 1
+    fi
+    ok "No overlay collisions (${#rel_files[@]} standalone files)."
+}
+
+# Download a list of repo-relative files at a given commit into dest_dir
+download_files_at_commit() {
+    local commit="$1"
+    local dest_dir="$2"
+    shift 2
+    local rel_path
+    for rel_path in "$@"; do
+        mkdir -p "$dest_dir/$(dirname "$rel_path")"
+        fetch_url "https://raw.githubusercontent.com/${TARGET_REPO}/${commit}/${rel_path}" \
+            "$dest_dir/$rel_path" 0
+    done
+}
+
+# Verify patches against TARGET_COMMIT; if drifted, attempt 3-way git cherry-pick rebase
+verify_and_maybe_rebase_patches() {
+    collect_patch_files
+    log "Testing ${#SERIES[@]} patch(es) against Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12}) [${#PATCH_FILES[@]} upstream file(s)]..."
+
+    local tmp_direct
+    tmp_direct="$(make_tmp_dir)"
+    download_files_at_commit "$TARGET_COMMIT" "$tmp_direct" "${PATCH_FILES[@]}"
+
+    git -C "$tmp_direct" init -q
+    git -C "$tmp_direct" config user.name "FreeFox Updater"
+    git -C "$tmp_direct" config user.email "freefox@localhost"
+    git -C "$tmp_direct" add -A
+    git -C "$tmp_direct" commit -q -m "Upstream Firefox ${TARGET_VERSION} (${TARGET_COMMIT})"
+
+    local direct_failed=0
+    local drifted_patches=()
+    local patch_name
+    for patch_name in "${SERIES[@]}"; do
+        if git -C "$tmp_direct" apply --check "$ROOT_DIR/patches/$patch_name" 2>/dev/null; then
+            git -C "$tmp_direct" apply "$ROOT_DIR/patches/$patch_name"
+            ok "Direct apply: $patch_name"
+        else
+            warn "Direct apply failed for $patch_name (context drift or conflict)."
+            drifted_patches+=("$patch_name")
+            direct_failed=1
+        fi
+    done
+
+    if [[ "$direct_failed" -eq 0 ]]; then
+        ok "All ${#SERIES[@]} patch(es) apply cleanly to Firefox ${TARGET_VERSION}."
+        return 0
+    fi
+
+    # Tier 2: True 3-way merge using OLD_COMMIT -> TARGET_COMMIT ancestor history
+    if [[ "$TARGET_COMMIT" == "$UPSTREAM_COMMIT" ]]; then
+        err "Patches do not apply even to the currently pinned commit ($UPSTREAM_COMMIT)."
+        exit 1
+    fi
+
+    log "Attempting 3-way git rebase from ${UPSTREAM_VERSION} (${UPSTREAM_COMMIT:0:12}) -> ${TARGET_VERSION} (${TARGET_COMMIT:0:12})..."
+    local tmp_rebase
+    tmp_rebase="$(make_tmp_dir)"
+    download_files_at_commit "$UPSTREAM_COMMIT" "$tmp_rebase" "${PATCH_FILES[@]}"
+
+    git -C "$tmp_rebase" init -q
+    git -C "$tmp_rebase" config user.name "FreeFox Updater"
+    git -C "$tmp_rebase" config user.email "freefox@localhost"
+    git -C "$tmp_rebase" add -A
+    git -C "$tmp_rebase" commit -q -m "Base upstream Firefox ${UPSTREAM_VERSION} (${UPSTREAM_COMMIT})"
+    git -C "$tmp_rebase" tag old-upstream-base
+
+    local old_patch_commits=()
+    for patch_name in "${SERIES[@]}"; do
+        if ! git -C "$tmp_rebase" apply "$ROOT_DIR/patches/$patch_name"; then
+            err "Internal error: could not apply $patch_name onto old pinned commit $UPSTREAM_COMMIT."
+            exit 1
+        fi
+        git -C "$tmp_rebase" add -A
+        git -C "$tmp_rebase" commit -q -m "FreeFox patch: ${patch_name}"
+        old_patch_commits+=("$(git -C "$tmp_rebase" rev-parse HEAD)")
+    done
+
+    # Create new-upstream branch from old-upstream-base and replace with clean TARGET_COMMIT files
+    git -C "$tmp_direct" checkout -q -- .
+    git -C "$tmp_rebase" checkout -q -b new-upstream old-upstream-base
+    local rel_path
+    for rel_path in "${PATCH_FILES[@]}"; do
+        cp "$tmp_direct/$rel_path" "$tmp_rebase/$rel_path"
+    done
+    git -C "$tmp_rebase" add -A
+    git -C "$tmp_rebase" commit -q --allow-empty -m "New upstream Firefox ${TARGET_VERSION} (${TARGET_COMMIT})"
+    git -C "$tmp_rebase" tag new-upstream-base
+
+    local idx=0
+    local refreshed_names=()
+    local new_patch_commits=()
+    for patch_name in "${SERIES[@]}"; do
+        local old_sha="${old_patch_commits[$idx]}"
+        if git -C "$tmp_rebase" cherry-pick --no-edit "$old_sha" >/dev/null 2>&1; then
+            new_patch_commits+=("$(git -C "$tmp_rebase" rev-parse HEAD)")
+            # Check if this patch was one of the drifted ones
+            local is_drifted=0
+            local dp
+            for dp in "${drifted_patches[@]}"; do
+                [[ "$dp" == "$patch_name" ]] && is_drifted=1
+            done
+            if [[ "$is_drifted" -eq 1 ]]; then
+                ok "3-way merge cleanly rebased: $patch_name"
+                refreshed_names+=("$patch_name")
+            else
+                ok "3-way merge ok: $patch_name"
+            fi
+        else
+            err "Semantic conflict while rebasing $patch_name onto Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12})!"
+            rm -rf "$REBASE_DIR"
+            mkdir -p "$(dirname "$REBASE_DIR")"
+            cp -R "$tmp_rebase" "$REBASE_DIR"
+            cat > "$REBASE_DIR/.rebase-meta.env" <<EOF
+TARGET_REPO="${TARGET_REPO}"
+TARGET_BRANCH="${TARGET_BRANCH}"
+TARGET_VERSION="${TARGET_VERSION}"
+TARGET_COMMIT="${TARGET_COMMIT}"
+EOF
+            echo "" >&2
+            err "Conflicted files in $REBASE_DIR:"
+            git -C "$REBASE_DIR" diff --name-only --diff-filter=U | sed 's/^/  - /' >&2
+            echo "" >&2
+            err "Your upstream.env and patches/ were NOT modified."
+            err "To resolve and regenerate patches:"
+            err "  1. Edit the conflicted file(s) in $REBASE_DIR"
+            err "  2. Run: git -C $REBASE_DIR add -A && git -C $REBASE_DIR cherry-pick --continue"
+            if [[ $((idx + 1)) -lt "${#SERIES[@]}" ]]; then
+                local remaining_shas=()
+                local r
+                for ((r = idx + 1; r < ${#SERIES[@]}; r++)); do
+                    remaining_shas+=("${old_patch_commits[$r]}")
+                done
+                err "  3. Replay remaining patch(es): git -C $REBASE_DIR cherry-pick --no-edit ${remaining_shas[*]}"
+                err "  4. Run: ./run/update --export-patches"
+            else
+                err "  3. Run: ./run/update --export-patches"
+            fi
+            exit 1
+        fi
+        idx=$((idx + 1))
+    done
+
+    if [[ "$NO_REFRESH_PATCHES" -eq 1 ]]; then
+        err "Patches needed 3-way rebase (${refreshed_names[*]}), but --no-refresh-patches was specified."
+        exit 1
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        ok "[dry-run] 3-way rebase succeeded; would refresh: ${refreshed_names[*]}"
+        return 0
+    fi
+
+    # Atomically regenerate drifted patches and re-verify direct apply!
+    log "Refreshing ${#refreshed_names[@]} drifted patch file(s) in patches/..."
+    local i=0
+    for patch_name in "${SERIES[@]}"; do
+        local need_refresh=0
+        local rn
+        for rn in "${refreshed_names[@]}"; do
+            [[ "$rn" == "$patch_name" ]] && need_refresh=1
+        done
+        if [[ "$need_refresh" -eq 1 ]]; then
+            local new_sha="${new_patch_commits[$i]}"
+            local diff_out
+            diff_out="$(git -C "$tmp_rebase" diff "${new_sha}~1" "$new_sha")"
+            write_patch_with_subject "$ROOT_DIR/patches/$patch_name" "$diff_out"
+            ok "Refreshed patches/$patch_name"
+        fi
+        i=$((i + 1))
+    done
+
+    # Re-verify every patch now applies directly and cleanly against clean TARGET_COMMIT!
+    git -C "$tmp_direct" checkout -q -- .
+    for patch_name in "${SERIES[@]}"; do
+        git -C "$tmp_direct" apply --check "$ROOT_DIR/patches/$patch_name"
+        git -C "$tmp_direct" apply "$ROOT_DIR/patches/$patch_name"
+    done
+    ok "Verified all refreshed patches apply cleanly directly to Firefox ${TARGET_VERSION}."
+}
+
+# Check free disk space (GB) before a fresh full Firefox clone
+check_disk_space_for_clone() {
+    local check_path="$TARGET_DIR"
+    while [[ ! -e "$check_path" && "$check_path" != "/" ]]; do
+        check_path="$(dirname "$check_path")"
+    done
+    local avail_kb
+    avail_kb="$(df -Pk "$check_path" | awk 'NR==2 {print $4}')"
+    local avail_gb=$((avail_kb / 1024 / 1024))
+    if [[ "$avail_gb" -lt 12 ]]; then
+        warn "Only ${avail_gb} GiB free on $(df -Pk "$check_path" | awk 'NR==2 {print $6}'). A full Firefox checkout + artifact build typically needs 12–15 GiB."
+    fi
+}
+
+# Fetch/sync full Firefox checkout and apply overlay + patches idempotently
+sync_and_patch_checkout() {
+    local desired_fingerprint
+    desired_fingerprint="$(compute_state_fingerprint)"
+    local state_file="$TARGET_DIR/.freefox-state"
+
+    if [[ "$FORCE" -eq 0 && -d "$TARGET_DIR/.git" && -f "$state_file" ]]; then
+        local current_head current_fp
+        current_head="$(git -C "$TARGET_DIR" rev-parse HEAD 2>/dev/null || true)"
+        current_fp="$(cat "$state_file" 2>/dev/null || true)"
+        if [[ "$current_head" == "$TARGET_COMMIT" && "$current_fp" == "$desired_fingerprint" ]]; then
+            ok "Local checkout at $TARGET_DIR is already synced and patched for Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12})."
+            return 0
+        fi
+    fi
+
+    if [[ -d "$TARGET_DIR/.git" ]]; then
+        # Recover from stale git lock if a previous run was killed abruptly
+        if [[ -f "$TARGET_DIR/.git/index.lock" ]]; then
+            warn "Removing stale $TARGET_DIR/.git/index.lock"
+            rm -f "$TARGET_DIR/.git/index.lock"
+        fi
+        log "Updating local Firefox checkout at $TARGET_DIR to ${TARGET_VERSION} (${TARGET_COMMIT:0:12}, depth=${FETCH_DEPTH})..."
+        git -C "$TARGET_DIR" remote set-url origin "https://github.com/${TARGET_REPO}.git" 2>/dev/null || \
+            git -C "$TARGET_DIR" remote add origin "https://github.com/${TARGET_REPO}.git"
+
+        # Reset & clean any prior FreeFox patches/overlays before fetching/checking out
+        git -C "$TARGET_DIR" reset --hard -q HEAD 2>/dev/null || true
+        git -C "$TARGET_DIR" clean -fdx -q -e objdir-freefox -e .gradle -e mozconfig || true
+
+        local current_head=""
+        current_head="$(git -C "$TARGET_DIR" rev-parse HEAD 2>/dev/null || true)"
+        if [[ "$current_head" != "$TARGET_COMMIT" ]]; then
+            if ! git -C "$TARGET_DIR" fetch --depth "$FETCH_DEPTH" origin "$TARGET_COMMIT"; then
+                warn "Direct SHA fetch failed; fetching branch ${TARGET_BRANCH} with depth ${FETCH_DEPTH}..."
+                git -C "$TARGET_DIR" fetch --depth "$FETCH_DEPTH" origin "$TARGET_BRANCH"
+            fi
+            git -C "$TARGET_DIR" checkout --force -q "$TARGET_COMMIT"
+        fi
+        git -C "$TARGET_DIR" reset --hard -q "$TARGET_COMMIT"
+        git -C "$TARGET_DIR" clean -fdx -q -e objdir-freefox -e .gradle -e mozconfig
+    else
+        check_disk_space_for_clone
+        log "Cloning ${TARGET_REPO} @ ${TARGET_COMMIT:0:12} (Firefox ${TARGET_VERSION}, depth=${FETCH_DEPTH}) into $TARGET_DIR..."
+        rm -rf "$TARGET_DIR"
+        mkdir -p "$(dirname "$TARGET_DIR")"
+        git init -q "$TARGET_DIR"
+        git -C "$TARGET_DIR" remote add origin "https://github.com/${TARGET_REPO}.git"
+        if ! git -C "$TARGET_DIR" fetch --depth "$FETCH_DEPTH" origin "$TARGET_COMMIT"; then
+            warn "Direct SHA fetch failed; fetching branch ${TARGET_BRANCH} with depth ${FETCH_DEPTH}..."
+            git -C "$TARGET_DIR" fetch --depth "$FETCH_DEPTH" origin "$TARGET_BRANCH"
+        fi
+        git -C "$TARGET_DIR" checkout --force -q "$TARGET_COMMIT"
+    fi
+
+    # Verify HEAD matches TARGET_COMMIT
+    local actual_head
+    actual_head="$(git -C "$TARGET_DIR" rev-parse HEAD)"
+    if [[ "$actual_head" != "$TARGET_COMMIT" ]]; then
+        err "Checkout HEAD ($actual_head) does not match expected target ($TARGET_COMMIT)!"
+        exit 1
+    fi
+
+    # Copy overlay and apply all patches
+    log "Applying FreeFox overlay and ${#SERIES[@]} patch(es) to $TARGET_DIR..."
+    cp -R "$OVERLAY_DIR/." "$TARGET_DIR/"
+
+    local patch_name
+    for patch_name in "${SERIES[@]}"; do
+        dbg "Applying $patch_name"
+        git -C "$TARGET_DIR" apply --check "$ROOT_DIR/patches/$patch_name"
+        git -C "$TARGET_DIR" apply "$ROOT_DIR/patches/$patch_name"
+        ok "Applied $patch_name"
+    done
+
+    printf '%s\n' "$desired_fingerprint" > "$state_file"
+    ok "Patched Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12}) is ready at $TARGET_DIR"
+}
+
+run_standalone_tests() {
+    if [[ ! -d "$ROOT_DIR/standalone-tests" ]]; then
+        return 0
+    fi
+    if command -v gradle >/dev/null 2>&1; then
+        log "Running standalone Freenet URL resolver unit tests..."
+        (cd "$ROOT_DIR/standalone-tests" && gradle test --console=plain)
+        ok "Standalone unit tests passed."
+    else
+        warn "gradle not found in PATH; skipping --verify unit tests."
+    fi
+}
+
+main() {
+    require_cmd git
+    require_cmd curl
+    require_cmd python3
+
+    acquire_lock
+
+    if [[ "$EXPORT_PATCHES" -eq 1 ]]; then
+        handle_export_patches
+    fi
+
+    if [[ ! -f "$UPSTREAM_ENV" ]]; then
+        err "Missing $UPSTREAM_ENV"
+        exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "$UPSTREAM_ENV"
+
+    TARGET_REPO="$UPSTREAM_REPO"
+    TARGET_BRANCH="${OVERRIDE_BRANCH:-$UPSTREAM_BRANCH}"
+    TARGET_VERSION=""
+    TARGET_COMMIT=""
+
+    load_series
+    resolve_upstream_target
+
+    log "Pinned: Firefox ${UPSTREAM_VERSION} (${UPSTREAM_COMMIT:0:12}) [${UPSTREAM_BRANCH}]"
+    log "Target: Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12}) [${TARGET_BRANCH}]"
+
+    check_overlay_collisions
+    verify_and_maybe_rebase_patches
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        ok "[dry-run] Complete. No files were modified."
+        exit 0
+    fi
+
+    if [[ "$PINNED_ONLY" -eq 0 ]] && [[ "$TARGET_COMMIT" != "$UPSTREAM_COMMIT" || "$TARGET_BRANCH" != "$UPSTREAM_BRANCH" || "$TARGET_VERSION" != "$UPSTREAM_VERSION" ]]; then
+        write_upstream_env_atomic "$TARGET_REPO" "$TARGET_BRANCH" "$TARGET_VERSION" "$TARGET_COMMIT"
+        ok "Updated upstream.env -> Firefox ${TARGET_VERSION} (${TARGET_COMMIT:0:12})"
+    else
+        ok "upstream.env is already up to date (Firefox ${TARGET_VERSION})."
+    fi
+
+    if [[ "$NO_CHECKOUT" -eq 0 ]]; then
+        sync_and_patch_checkout
+    else
+        log "Skipping full Firefox checkout (--no-checkout)."
+    fi
+
+    if [[ "$RUN_VERIFY" -eq 1 ]]; then
+        run_standalone_tests
+    fi
+
+    if [[ -n "$BUILD_VARIANT" ]]; then
+        log "Starting APK build (${BUILD_VARIANT})..."
+        FREEFOX_DIR="$TARGET_DIR" FREEFOX_SKIP_SYNC=1 "$ROOT_DIR/scripts/build-apk.sh" "$BUILD_VARIANT"
+    fi
+}
+
+main

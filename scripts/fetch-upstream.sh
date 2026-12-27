@@ -50,18 +50,19 @@ if [[ "$MODE" == "patch-check" ]]; then
 fi
 
 TARGET_DIR="${TARGET_DIR:-$ROOT_DIR/build/firefox}"
+FETCH_DEPTH="${FREEFOX_FETCH_DEPTH:-50}"
 
 if [[ -d "$TARGET_DIR/.git" ]]; then
-    echo "Updating existing upstream checkout at $TARGET_DIR to ${UPSTREAM_COMMIT} (${UPSTREAM_VERSION})..."
-    git -C "$TARGET_DIR" fetch --depth 1 origin "$UPSTREAM_COMMIT"
+    echo "Updating existing upstream checkout at $TARGET_DIR to ${UPSTREAM_COMMIT} (${UPSTREAM_VERSION}, depth=${FETCH_DEPTH})..."
+    git -C "$TARGET_DIR" fetch --depth "$FETCH_DEPTH" origin "$UPSTREAM_COMMIT"
     git -C "$TARGET_DIR" checkout --force "$UPSTREAM_COMMIT"
-    git -C "$TARGET_DIR" clean -fdx -e objdir-freefox
+    git -C "$TARGET_DIR" clean -fdx -e objdir-freefox -e .gradle -e mozconfig
 else
-    echo "Cloning ${UPSTREAM_REPO} (${UPSTREAM_BRANCH} @ ${UPSTREAM_COMMIT}, Firefox ${UPSTREAM_VERSION})..."
+    echo "Cloning ${UPSTREAM_REPO} (${UPSTREAM_BRANCH} @ ${UPSTREAM_COMMIT}, Firefox ${UPSTREAM_VERSION}, depth=${FETCH_DEPTH})..."
     mkdir -p "$(dirname "$TARGET_DIR")"
     git init -q "$TARGET_DIR"
     git -C "$TARGET_DIR" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
-    git -C "$TARGET_DIR" fetch --depth 1 origin "$UPSTREAM_COMMIT"
+    git -C "$TARGET_DIR" fetch --depth "$FETCH_DEPTH" origin "$UPSTREAM_COMMIT"
     git -C "$TARGET_DIR" checkout --force FETCH_HEAD
 fi
 
